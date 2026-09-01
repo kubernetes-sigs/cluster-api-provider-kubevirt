@@ -82,3 +82,18 @@ const (
 	// errors are usually transient and failed provisioning are automatically re-tried by the controller.
 	LoadBalancerProvisioningFailedReason = "LoadBalancerProvisioningFailed"
 )
+
+// Conditions and condition Reasons for the KubevirtRemediation object
+
+const (
+	// RemediationSkippedCondition is True while the Machine has the
+	// cluster.x-k8s.io/skip-remediation annotation. Its last transition tells
+	// when the annotation was removed.
+	RemediationSkippedCondition = "RemediationSkipped"
+
+	// RemediationSkippedReason documents a Machine with the skip-remediation annotation.
+	RemediationSkippedReason = "RemediationSkipped"
+
+	// RemediationNotSkippedReason documents a Machine whose skip-remediation annotation was removed.
+	RemediationNotSkippedReason = "RemediationNotSkipped"
+)
