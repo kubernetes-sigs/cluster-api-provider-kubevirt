@@ -272,6 +272,11 @@ spec:
                   - name
                   type: object
                 type: array
+              infraResourcesInOwnerNamespace:
+                description: |-
+                  InfraResourcesInOwnerNamespace denotes whether the cluster's infra resources are
+                  in the management cluster and the cluster's namespace.
+                type: boolean
               initialization:
                 description: Initialization tracks CAPI v1beta2 contract initialization
                   fields.

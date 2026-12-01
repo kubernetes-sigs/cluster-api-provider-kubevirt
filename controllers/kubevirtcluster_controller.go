@@ -116,8 +116,40 @@ func (r *KubevirtClusterReconciler) Reconcile(goctx gocontext.Context, req ctrl.
 		Logger:          ctrl.LoggerFrom(goctx).WithName(req.Namespace).WithName(req.Name),
 	}
 
+	// Initialize the patch helper before generating the infra client so topology
+	// information is persisted even when later reconciliation steps fail.
+	patchHelper, err := patch.NewHelper(kubevirtCluster, r.Client)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	// Always attempt to Patch the KubevirtCluster object and status after each reconciliation.
+	defer func() {
+		if err := clusterContext.PatchKubevirtCluster(patchHelper); err != nil {
+			if err = r.filterOutNotFoundError(err); err != nil {
+				clusterContext.Logger.Error(err, "failed to patch KubevirtCluster")
+				if rerr == nil {
+					rerr = err
+				}
+			}
+		}
+	}()
+
 	infraClusterClient, infraClusterNamespace, err := r.InfraCluster.GenerateInfraClusterClient(kubevirtCluster.Spec.InfraClusterSecretRef, kubevirtCluster.Namespace, goctx)
 	if err != nil {
+		releaseFinalizer, namespaceErr := r.shouldReleaseFinalizerOnNamespaceDeletion(goctx, kubevirtCluster, err)
+		if namespaceErr != nil {
+			return ctrl.Result{}, errors.Wrap(namespaceErr, "failed to determine whether the cluster namespace is terminating")
+		}
+		if releaseFinalizer {
+			conditions.Set(clusterContext.KubevirtCluster, metav1.Condition{
+				Type:    infrav1.LoadBalancerAvailableCondition,
+				Status:  metav1.ConditionFalse,
+				Reason:  clusterv1.DeletingReason,
+				Message: "Infra kubeconfig secret was deleted with the cluster namespace; namespace garbage collection will remove remaining resources",
+			})
+			controllerutil.RemoveFinalizer(clusterContext.KubevirtCluster, infrav1.ClusterFinalizer)
+			return ctrl.Result{}, nil
+		}
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, errors.Wrap(err, "failed to generate infra cluster client")
 	}
 	if infraClusterClient == nil {
@@ -127,29 +159,15 @@ func (r *KubevirtClusterReconciler) Reconcile(goctx gocontext.Context, req ctrl.
 
 	loadBalancerNamespace := GetLoadBalancerNamespace(kubevirtCluster, infraClusterNamespace)
 
+	if err := r.updateInfraResourcesInOwnerNamespace(clusterContext, infraClusterClient, loadBalancerNamespace); err != nil {
+		clusterContext.Logger.Error(err, "Failed to determine whether infra resources are in the cluster namespace")
+	}
+
 	// Create a helper for managing a service hosting the load-balancer.
 	externalLoadBalancer, err := loadbalancer.NewLoadBalancer(clusterContext, infraClusterClient, loadBalancerNamespace)
 	if err != nil {
 		return ctrl.Result{}, errors.Wrapf(err, "failed to create helper for managing the externalLoadBalancer")
 	}
-
-	// Initialize the patch helper
-	patchHelper, err := patch.NewHelper(kubevirtCluster, r.Client)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	// Always attempt to Patch the KubevirtCluster object and status after each reconciliation.
-	defer func() {
-		if err := clusterContext.PatchKubevirtCluster(patchHelper); err != nil {
-			if err = r.filterOutNotFoundError(err); err != nil {
-
-				clusterContext.Logger.Error(err, "failed to patch KubevirtCluster")
-				if rerr == nil {
-					rerr = err
-				}
-			}
-		}
-	}()
 
 	// Add finalizer first if it does not exist to avoid the race condition between init and delete
 	if !controllerutil.ContainsFinalizer(kubevirtCluster, infrav1.ClusterFinalizer) {
@@ -296,6 +314,64 @@ func (r *KubevirtClusterReconciler) reconcileDelete(ctx *context.ClusterContext,
 	controllerutil.RemoveFinalizer(ctx.KubevirtCluster, infrav1.ClusterFinalizer)
 
 	return ctrl.Result{}, nil
+}
+
+func (r *KubevirtClusterReconciler) updateInfraResourcesInOwnerNamespace(
+	ctx *context.ClusterContext,
+	infraClusterClient client.Client,
+	loadBalancerNamespace string,
+) error {
+	isOwnerNamespaceLocal, err := infraResourcesInOwnerNamespace(
+		ctx.Context,
+		r.Client,
+		infraClusterClient,
+		ctx.KubevirtCluster.Spec.InfraClusterSecretRef,
+		ctx.KubevirtCluster.Namespace,
+		loadBalancerNamespace,
+	)
+	if err != nil {
+		return err
+	}
+
+	ctx.KubevirtCluster.Status.InfraResourcesInOwnerNamespace = isOwnerNamespaceLocal
+	return nil
+}
+
+func (r *KubevirtClusterReconciler) shouldReleaseFinalizerOnNamespaceDeletion(
+	goctx gocontext.Context,
+	kubevirtCluster *infrav1.KubevirtCluster,
+	generateClientErr error,
+) (bool, error) {
+	if !apierrors.IsNotFound(generateClientErr) {
+		return false, nil
+	}
+	if kubevirtCluster.DeletionTimestamp.IsZero() {
+		return false, nil
+	}
+
+	secretNamespace := kubevirtCluster.Namespace
+	if infraClusterSecretRef := kubevirtCluster.Spec.InfraClusterSecretRef; infraClusterSecretRef != nil && infraClusterSecretRef.Namespace != "" {
+		secretNamespace = infraClusterSecretRef.Namespace
+	}
+	if secretNamespace != kubevirtCluster.Namespace {
+		return false, nil
+	}
+	if loadBalancerNamespace := kubevirtCluster.Spec.ControlPlaneServiceTemplate.ObjectMeta.Namespace; loadBalancerNamespace != "" && loadBalancerNamespace != kubevirtCluster.Namespace {
+		return false, nil
+	}
+	if !kubevirtCluster.Status.InfraResourcesInOwnerNamespace {
+		return false, nil
+	}
+
+	namespace := &corev1.Namespace{}
+	if err := r.Get(goctx, client.ObjectKey{Name: kubevirtCluster.Namespace}, namespace); err != nil {
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		return false, err
+	}
+
+	return namespace.Status.Phase == corev1.NamespaceTerminating, nil
 }
 
 // SetupWithManager will add watches for this controller.

@@ -4820,6 +4820,11 @@ spec:
                   can be added as events to the Machine object and/or logged in the
                   controller's output.
                 type: string
+              infraResourcesInOwnerNamespace:
+                description: |-
+                  InfraResourcesInOwnerNamespace denotes whether the machine's infra resources are
+                  in the management cluster and the machine's namespace.
+                type: boolean
               initialization:
                 description: Initialization tracks CAPI v1beta2 contract initialization
                   fields.

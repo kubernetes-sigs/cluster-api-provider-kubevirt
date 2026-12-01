@@ -66,6 +66,7 @@ type KubevirtMachineReconciler struct {
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=kubevirtmachines,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=kubevirtmachines/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=clusters;machines,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=secrets;,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups=kubevirt.io,resources=virtualmachines;,verbs=get;create;update;patch;delete
 // +kubebuilder:rbac:groups=kubevirt.io,resources=virtualmachineinstances;,verbs=get;delete
@@ -262,6 +263,10 @@ func (r *KubevirtMachineReconciler) reconcileNormal(ctx *context.MachineContext)
 	if infraClusterClient == nil {
 		ctx.Logger.Info("Waiting for infra cluster client...")
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+	}
+
+	if err := r.updateInfraResourcesInOwnerNamespace(ctx, infraClusterClient, vmNamespace); err != nil {
+		ctx.Logger.Error(err, "Failed to determine whether infra resources are in the machine namespace")
 	}
 
 	if err := r.reconcileKubevirtBootstrapSecret(ctx, infraClusterClient, vmNamespace, clusterNodeSshKeys); err != nil {
@@ -467,6 +472,53 @@ func (r *KubevirtMachineReconciler) reconcileNormal(ctx *context.MachineContext)
 	return ctrl.Result{}, nil
 }
 
+func (r *KubevirtMachineReconciler) shouldReleaseFinalizerOnNamespaceDeletion(ctx *context.MachineContext, generateClientErr error) (bool, error) {
+	if !apierrors.IsNotFound(generateClientErr) {
+		return false, nil
+	}
+
+	secretNamespace := ctx.KubevirtMachine.Namespace
+	if infraClusterSecretRef := ctx.KubevirtMachine.Spec.InfraClusterSecretRef; infraClusterSecretRef != nil && infraClusterSecretRef.Namespace != "" {
+		secretNamespace = infraClusterSecretRef.Namespace
+	}
+	if secretNamespace != ctx.KubevirtMachine.Namespace {
+		return false, nil
+	}
+	if vmNamespace := ctx.KubevirtMachine.Spec.VirtualMachineTemplate.ObjectMeta.Namespace; vmNamespace != "" && vmNamespace != ctx.KubevirtMachine.Namespace {
+		return false, nil
+	}
+	if !ctx.KubevirtMachine.Status.InfraResourcesInOwnerNamespace {
+		return false, nil
+	}
+
+	namespace := &corev1.Namespace{}
+	if err := r.Get(ctx.Context, client.ObjectKey{Name: ctx.KubevirtMachine.Namespace}, namespace); err != nil {
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		return false, err
+	}
+
+	return namespace.Status.Phase == corev1.NamespaceTerminating, nil
+}
+
+func (r *KubevirtMachineReconciler) updateInfraResourcesInOwnerNamespace(ctx *context.MachineContext, infraClusterClient client.Client, vmNamespace string) error {
+	isOwnerNamespaceLocal, err := infraResourcesInOwnerNamespace(
+		ctx.Context,
+		r.Client,
+		infraClusterClient,
+		ctx.KubevirtMachine.Spec.InfraClusterSecretRef,
+		ctx.KubevirtMachine.Namespace,
+		vmNamespace,
+	)
+	if err != nil {
+		return err
+	}
+
+	ctx.KubevirtMachine.Status.InfraResourcesInOwnerNamespace = isOwnerNamespaceLocal
+	return nil
+}
+
 func machineHasKnownInternalIP(kubevirtMachine *infrav1.KubevirtMachine) bool {
 	for _, addr := range kubevirtMachine.Status.Addresses {
 		if addr.Type == clusterv1.MachineInternalIP && addr.Address != "" {
@@ -532,6 +584,25 @@ func (r *KubevirtMachineReconciler) reconcileDelete(ctx *context.MachineContext)
 
 	infraClusterClient, infraClusterNamespace, err := r.InfraCluster.GenerateInfraClusterClient(ctx.KubevirtMachine.Spec.InfraClusterSecretRef, ctx.KubevirtMachine.Namespace, ctx.Context)
 	if err != nil {
+		releaseFinalizer, namespaceErr := r.shouldReleaseFinalizerOnNamespaceDeletion(ctx, err)
+		if namespaceErr != nil {
+			return ctrl.Result{}, errors.Wrap(namespaceErr, "failed to determine whether the machine namespace is terminating")
+		}
+		if releaseFinalizer {
+			conditions.Set(ctx.KubevirtMachine, metav1.Condition{
+				Type:    infrav1.VMProvisionedCondition,
+				Status:  metav1.ConditionFalse,
+				Reason:  clusterv1.DeletingReason,
+				Message: "Infra kubeconfig secret was deleted with the machine namespace; namespace garbage collection will remove remaining resources",
+			})
+			controllerutil.RemoveFinalizer(ctx.KubevirtMachine, infrav1.MachineFinalizer)
+			if err := ctx.PatchKubevirtMachine(patchHelper); err != nil {
+				if err = utilerrors.FilterOut(err, apierrors.IsNotFound); err != nil {
+					return ctrl.Result{}, errors.Wrap(err, "failed to patch KubevirtMachine")
+				}
+			}
+			return ctrl.Result{}, nil
+		}
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, errors.Wrap(err, "failed to generate infra cluster client")
 	}
 	if infraClusterClient == nil {
@@ -547,6 +618,13 @@ func (r *KubevirtMachineReconciler) reconcileDelete(ctx *context.MachineContext)
 	vmNamespace := ctx.KubevirtMachine.Spec.VirtualMachineTemplate.ObjectMeta.Namespace
 	if vmNamespace == "" {
 		vmNamespace = infraClusterNamespace
+	}
+
+	if err := r.updateInfraResourcesInOwnerNamespace(ctx, infraClusterClient, vmNamespace); err != nil {
+		ctx.Logger.Error(err, "Failed to determine whether infra resources are in the machine namespace")
+	}
+	if err := ctx.PatchKubevirtMachine(patchHelper); err != nil {
+		return ctrl.Result{}, errors.Wrap(err, "failed to patch KubevirtMachine")
 	}
 
 	ctx.Logger.Info("Deleting VM bootstrap secret...")
