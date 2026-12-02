@@ -91,6 +91,11 @@ type KubevirtMachineStatus struct {
 	// +optional
 	LoadBalancerConfigured bool `json:"loadBalancerConfigured,omitempty"`
 
+	// InfraResourcesInOwnerNamespace denotes whether the machine's infra resources are
+	// in the management cluster and the machine's namespace.
+	// +optional
+	InfraResourcesInOwnerNamespace bool `json:"infraResourcesInOwnerNamespace,omitempty"`
+
 	// Addresses contains the associated addresses for the machine.
 	// +optional
 	Addresses []clusterv1.MachineAddress `json:"addresses,omitempty"`
@@ -174,4 +179,3 @@ type KubevirtMachineList struct {
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []KubevirtMachine `json:"items"`
 }
-
