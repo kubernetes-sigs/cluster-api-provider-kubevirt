@@ -397,7 +397,8 @@ func (r *KubevirtMachineReconciler) reconcileNormal(ctx *context.MachineContext)
 		},
 	}
 
-	// Add all IP addresses from the VMI interfaces (supports dual-stack IPv4/IPv6)
+	// Add all usable IP addresses from the VMI interfaces (supports dual-stack IPv4/IPv6).
+	// Link-local addresses are already filtered out by Addresses().
 	allAddresses := externalMachine.Addresses()
 	for _, addr := range allAddresses {
 		machineAddresses = append(machineAddresses,
@@ -469,7 +470,7 @@ func (r *KubevirtMachineReconciler) reconcileNormal(ctx *context.MachineContext)
 
 func machineHasKnownInternalIP(kubevirtMachine *infrav1.KubevirtMachine) bool {
 	for _, addr := range kubevirtMachine.Status.Addresses {
-		if addr.Type == clusterv1.MachineInternalIP && addr.Address != "" {
+		if addr.Type == clusterv1.MachineInternalIP && kubevirt.IsUsableNodeAddress(addr.Address) {
 			return true
 		}
 	}

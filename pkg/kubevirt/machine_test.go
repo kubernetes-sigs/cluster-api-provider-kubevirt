@@ -299,6 +299,63 @@ var _ = Describe("With KubeVirt VM running", func() {
 		Expect(addresses).To(ContainElement("2001:db8::2"))
 	})
 
+	It("Address should skip link-local addresses", func() {
+		originalInterfaces := virtualMachineInstance.Status.Interfaces
+		DeferCleanup(func() { virtualMachineInstance.Status.Interfaces = originalInterfaces })
+
+		virtualMachineInstance.Status.Interfaces = []kubevirtv1.VirtualMachineInstanceNetworkInterface{
+			{IP: "fe80::5054:ff:fe12:3456", IPs: []string{"fe80::5054:ff:fe12:3456", "10.0.0.5"}},
+		}
+		fakeClient = fake.NewClientBuilder().WithScheme(testing.SetupScheme()).WithRuntimeObjects(cluster, kubevirtMachine, virtualMachine, virtualMachineInstance, bootstrapDataSecret).Build()
+
+		externalMachine, err := defaultTestMachine(machineContext, namespace, fakeClient, fakeVMCommandExecutor, []byte(sshKey))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(externalMachine.Address()).To(Equal("10.0.0.5"))
+	})
+
+	It("Address should return '' when only link-local addresses are reported", func() {
+		originalInterfaces := virtualMachineInstance.Status.Interfaces
+		DeferCleanup(func() { virtualMachineInstance.Status.Interfaces = originalInterfaces })
+
+		virtualMachineInstance.Status.Interfaces = []kubevirtv1.VirtualMachineInstanceNetworkInterface{
+			{IP: "fe80::5054:ff:fe12:3456", IPs: []string{"fe80::5054:ff:fe12:3456", "169.254.10.20"}},
+		}
+		fakeClient = fake.NewClientBuilder().WithScheme(testing.SetupScheme()).WithRuntimeObjects(cluster, kubevirtMachine, virtualMachine, virtualMachineInstance, bootstrapDataSecret).Build()
+
+		externalMachine, err := defaultTestMachine(machineContext, namespace, fakeClient, fakeVMCommandExecutor, []byte(sshKey))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(externalMachine.Address()).To(Equal(""))
+	})
+
+	It("Addresses should filter out link-local addresses", func() {
+		originalInterfaces := virtualMachineInstance.Status.Interfaces
+		DeferCleanup(func() { virtualMachineInstance.Status.Interfaces = originalInterfaces })
+
+		virtualMachineInstance.Status.Interfaces = []kubevirtv1.VirtualMachineInstanceNetworkInterface{
+			{IP: "10.0.0.5", IPs: []string{"10.0.0.5", "169.254.10.20", "fd00::5", "fe80::5054:ff:fe12:3456"}},
+		}
+		fakeClient = fake.NewClientBuilder().WithScheme(testing.SetupScheme()).WithRuntimeObjects(cluster, kubevirtMachine, virtualMachine, virtualMachineInstance, bootstrapDataSecret).Build()
+
+		externalMachine, err := defaultTestMachine(machineContext, namespace, fakeClient, fakeVMCommandExecutor, []byte(sshKey))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(externalMachine.Addresses()).To(Equal([]string{"10.0.0.5", "fd00::5"}))
+	})
+
+	It("Addresses should include usable iface.IP and filter link-local iface.IP", func() {
+		originalInterfaces := virtualMachineInstance.Status.Interfaces
+		DeferCleanup(func() { virtualMachineInstance.Status.Interfaces = originalInterfaces })
+
+		virtualMachineInstance.Status.Interfaces = []kubevirtv1.VirtualMachineInstanceNetworkInterface{
+			{IP: "fe80::5054:ff:fe12:3456", IPs: []string{"fd00::5"}},
+			{IP: "10.0.0.6"},
+		}
+		fakeClient = fake.NewClientBuilder().WithScheme(testing.SetupScheme()).WithRuntimeObjects(cluster, kubevirtMachine, virtualMachine, virtualMachineInstance, bootstrapDataSecret).Build()
+
+		externalMachine, err := defaultTestMachine(machineContext, namespace, fakeClient, fakeVMCommandExecutor, []byte(sshKey))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(externalMachine.Addresses()).To(Equal([]string{"fd00::5", "10.0.0.6"}))
+	})
+
 	It("IsReady should return true", func() {
 		externalMachine, err := defaultTestMachine(machineContext, namespace, fakeClient, fakeVMCommandExecutor, []byte(sshKey))
 		Expect(err).NotTo(HaveOccurred())
