@@ -7,7 +7,10 @@ import (
 	"github.com/golang/mock/gomock"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -196,6 +199,200 @@ var _ = Describe("Reconcile", func() {
 			kvc := &infrav1.KubevirtCluster{}
 			err = fakeClient.Get(fakeContext, namespacedName, kvc)
 			Expect(err).Should(HaveOccurred())
+		})
+	})
+
+	Context("reconcile cluster topology during namespace deletion", func() {
+		BeforeEach(func() {
+			clusterName = "test-cluster"
+			kubevirtClusterName = "test-kubevirt-cluster"
+			kubevirtCluster = testing.NewKubevirtCluster(kubevirtClusterName, kubevirtClusterName)
+			kubevirtCluster.Finalizers = []string{infrav1.ClusterFinalizer}
+			kubevirtCluster.Spec.InfraClusterSecretRef = &corev1.ObjectReference{
+				Name: "infra-cluster-credentials",
+			}
+			cluster = testing.NewCluster(kubevirtClusterName, kubevirtCluster)
+		})
+
+		It("records infra resources as owner-namespace-local when both clients resolve the same infra secret UID", func() {
+			infraSecret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "infra-cluster-credentials",
+					Namespace: kubevirtCluster.Namespace,
+					UID:       types.UID("management-cluster-secret"),
+				},
+			}
+			objects := []ctrlclient.Object{cluster, kubevirtCluster, infraSecret}
+			setupClient(objects)
+			infraClient := ctrlfake.NewClientBuilder().
+				WithScheme(testing.SetupScheme()).
+				WithObjects(infraSecret).
+				Build()
+			infraClusterMock.EXPECT().GenerateInfraClusterClient(
+				kubevirtCluster.Spec.InfraClusterSecretRef,
+				kubevirtCluster.Namespace,
+				fakeContext,
+			).Return(infraClient, kubevirtCluster.Namespace, nil)
+
+			_, err := kubevirtClusterReconciler.Reconcile(fakeContext, ctrl.Request{
+				NamespacedName: ctrlclient.ObjectKey{
+					Namespace: kubevirtCluster.Namespace,
+					Name:      kubevirtCluster.Name,
+				},
+			})
+			Expect(err).Should(HaveOccurred())
+
+			updated := &infrav1.KubevirtCluster{}
+			Expect(fakeClient.Get(fakeContext, ctrlclient.ObjectKeyFromObject(kubevirtCluster), updated)).To(Succeed())
+			Expect(updated.Status.InfraResourcesInOwnerNamespace).To(BeTrue())
+		})
+
+		It("does not record infra resources as owner-namespace-local for a different infra cluster", func() {
+			managementSecret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "infra-cluster-credentials",
+					Namespace: kubevirtCluster.Namespace,
+					UID:       types.UID("management-cluster-secret"),
+				},
+			}
+			externalSecret := managementSecret.DeepCopy()
+			externalSecret.UID = types.UID("external-cluster-secret")
+			objects := []ctrlclient.Object{cluster, kubevirtCluster, managementSecret}
+			setupClient(objects)
+			infraClient := ctrlfake.NewClientBuilder().
+				WithScheme(testing.SetupScheme()).
+				WithObjects(externalSecret).
+				Build()
+			infraClusterMock.EXPECT().GenerateInfraClusterClient(
+				kubevirtCluster.Spec.InfraClusterSecretRef,
+				kubevirtCluster.Namespace,
+				fakeContext,
+			).Return(infraClient, kubevirtCluster.Namespace, nil)
+
+			_, err := kubevirtClusterReconciler.Reconcile(fakeContext, ctrl.Request{
+				NamespacedName: ctrlclient.ObjectKey{
+					Namespace: kubevirtCluster.Namespace,
+					Name:      kubevirtCluster.Name,
+				},
+			})
+			Expect(err).Should(HaveOccurred())
+
+			updated := &infrav1.KubevirtCluster{}
+			Expect(fakeClient.Get(fakeContext, ctrlclient.ObjectKeyFromObject(kubevirtCluster), updated)).To(Succeed())
+			Expect(updated.Status.InfraResourcesInOwnerNamespace).To(BeFalse())
+		})
+
+		It("removes the finalizer when the owner-local infra secret is missing and the namespace is terminating", func() {
+			kubevirtCluster.SetDeletionTimestamp(&metav1.Time{Time: time.Now()})
+			kubevirtCluster.Status.InfraResourcesInOwnerNamespace = true
+			namespace := &corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{Name: kubevirtCluster.Namespace},
+				Status:     corev1.NamespaceStatus{Phase: corev1.NamespaceTerminating},
+			}
+			objects := []ctrlclient.Object{cluster, kubevirtCluster, namespace}
+			setupClient(objects)
+			infraClusterMock.EXPECT().GenerateInfraClusterClient(
+				kubevirtCluster.Spec.InfraClusterSecretRef,
+				kubevirtCluster.Namespace,
+				fakeContext,
+			).Return(nil, "", apierrors.NewNotFound(corev1.Resource("secrets"), "infra-cluster-credentials"))
+
+			result, err := kubevirtClusterReconciler.Reconcile(fakeContext, ctrl.Request{
+				NamespacedName: ctrlclient.ObjectKey{
+					Namespace: kubevirtCluster.Namespace,
+					Name:      kubevirtCluster.Name,
+				},
+			})
+			Expect(err).ShouldNot(HaveOccurred())
+			Expect(result.RequeueAfter).To(BeZero())
+			Expect(fakeClient.Get(fakeContext, ctrlclient.ObjectKeyFromObject(kubevirtCluster), &infrav1.KubevirtCluster{})).NotTo(Succeed())
+		})
+
+		It("keeps the finalizer when the namespace is active", func() {
+			kubevirtCluster.SetDeletionTimestamp(&metav1.Time{Time: time.Now()})
+			kubevirtCluster.Status.InfraResourcesInOwnerNamespace = true
+			namespace := &corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{Name: kubevirtCluster.Namespace},
+				Status:     corev1.NamespaceStatus{Phase: corev1.NamespaceActive},
+			}
+			objects := []ctrlclient.Object{cluster, kubevirtCluster, namespace}
+			setupClient(objects)
+			infraClusterMock.EXPECT().GenerateInfraClusterClient(
+				kubevirtCluster.Spec.InfraClusterSecretRef,
+				kubevirtCluster.Namespace,
+				fakeContext,
+			).Return(nil, "", apierrors.NewNotFound(corev1.Resource("secrets"), "infra-cluster-credentials"))
+
+			result, err := kubevirtClusterReconciler.Reconcile(fakeContext, ctrl.Request{
+				NamespacedName: ctrlclient.ObjectKey{
+					Namespace: kubevirtCluster.Namespace,
+					Name:      kubevirtCluster.Name,
+				},
+			})
+			Expect(err).Should(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(10 * time.Second))
+
+			updated := &infrav1.KubevirtCluster{}
+			Expect(fakeClient.Get(fakeContext, ctrlclient.ObjectKeyFromObject(kubevirtCluster), updated)).To(Succeed())
+			Expect(updated.Finalizers).To(ContainElement(infrav1.ClusterFinalizer))
+		})
+
+		It("keeps the finalizer when the infra topology was not recorded as owner-namespace-local", func() {
+			kubevirtCluster.SetDeletionTimestamp(&metav1.Time{Time: time.Now()})
+			namespace := &corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{Name: kubevirtCluster.Namespace},
+				Status:     corev1.NamespaceStatus{Phase: corev1.NamespaceTerminating},
+			}
+			objects := []ctrlclient.Object{cluster, kubevirtCluster, namespace}
+			setupClient(objects)
+			infraClusterMock.EXPECT().GenerateInfraClusterClient(
+				kubevirtCluster.Spec.InfraClusterSecretRef,
+				kubevirtCluster.Namespace,
+				fakeContext,
+			).Return(nil, "", apierrors.NewNotFound(corev1.Resource("secrets"), "infra-cluster-credentials"))
+
+			result, err := kubevirtClusterReconciler.Reconcile(fakeContext, ctrl.Request{
+				NamespacedName: ctrlclient.ObjectKey{
+					Namespace: kubevirtCluster.Namespace,
+					Name:      kubevirtCluster.Name,
+				},
+			})
+			Expect(err).Should(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(10 * time.Second))
+
+			updated := &infrav1.KubevirtCluster{}
+			Expect(fakeClient.Get(fakeContext, ctrlclient.ObjectKeyFromObject(kubevirtCluster), updated)).To(Succeed())
+			Expect(updated.Finalizers).To(ContainElement(infrav1.ClusterFinalizer))
+		})
+
+		It("keeps the finalizer when the load balancer namespace is external", func() {
+			kubevirtCluster.SetDeletionTimestamp(&metav1.Time{Time: time.Now()})
+			kubevirtCluster.Status.InfraResourcesInOwnerNamespace = true
+			kubevirtCluster.Spec.ControlPlaneServiceTemplate.ObjectMeta.Namespace = "external-lb-namespace"
+			namespace := &corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{Name: kubevirtCluster.Namespace},
+				Status:     corev1.NamespaceStatus{Phase: corev1.NamespaceTerminating},
+			}
+			objects := []ctrlclient.Object{cluster, kubevirtCluster, namespace}
+			setupClient(objects)
+			infraClusterMock.EXPECT().GenerateInfraClusterClient(
+				kubevirtCluster.Spec.InfraClusterSecretRef,
+				kubevirtCluster.Namespace,
+				fakeContext,
+			).Return(nil, "", apierrors.NewNotFound(corev1.Resource("secrets"), "infra-cluster-credentials"))
+
+			result, err := kubevirtClusterReconciler.Reconcile(fakeContext, ctrl.Request{
+				NamespacedName: ctrlclient.ObjectKey{
+					Namespace: kubevirtCluster.Namespace,
+					Name:      kubevirtCluster.Name,
+				},
+			})
+			Expect(err).Should(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(10 * time.Second))
+
+			updated := &infrav1.KubevirtCluster{}
+			Expect(fakeClient.Get(fakeContext, ctrlclient.ObjectKeyFromObject(kubevirtCluster), updated)).To(Succeed())
+			Expect(updated.Finalizers).To(ContainElement(infrav1.ClusterFinalizer))
 		})
 	})
 

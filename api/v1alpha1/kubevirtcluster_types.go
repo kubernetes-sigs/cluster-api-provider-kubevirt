@@ -97,6 +97,11 @@ type KubevirtClusterStatus struct {
 	// +optional
 	Initialization *KubevirtClusterInitializationStatus `json:"initialization,omitempty"`
 
+	// InfraResourcesInOwnerNamespace denotes whether the cluster's infra resources are
+	// in the management cluster and the cluster's namespace.
+	// +optional
+	InfraResourcesInOwnerNamespace bool `json:"infraResourcesInOwnerNamespace,omitempty"`
+
 	// FailureDomains don't mean much in CAPK since it's all local, but we can see how the rest of cluster API
 	// will use this if we populate it.
 	FailureDomains []clusterv1.FailureDomain `json:"failureDomains,omitempty"`
