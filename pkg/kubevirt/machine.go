@@ -19,6 +19,7 @@ package kubevirt
 import (
 	gocontext "context"
 	"fmt"
+	"net/netip"
 	"time"
 
 	"github.com/pkg/errors"
@@ -26,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	kubedrain "k8s.io/kubectl/pkg/drain"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
@@ -229,26 +231,73 @@ func (m *Machine) hasReadyCondition() bool {
 }
 
 // Address returns the IP address of the VM.
+// Link-local addresses are skipped: they are only valid on a single link and
+// cannot be used to reach the VM from outside the guest.
 func (m *Machine) Address() string {
-	if m.vmiInstance != nil && len(m.vmiInstance.Status.Interfaces) > 0 {
-		return m.vmiInstance.Status.Interfaces[0].IP
+	if m.vmiInstance == nil {
+		return ""
+	}
+
+	for _, iface := range m.vmiInstance.Status.Interfaces {
+		if IsUsableNodeAddress(iface.IP) {
+			return iface.IP
+		}
+		for _, ip := range iface.IPs {
+			if IsUsableNodeAddress(ip) {
+				return ip
+			}
+		}
 	}
 
 	return ""
 }
 
-// Addresses returns all IP addresses of the VM (for dual-stack support).
-// It collects IPs from all network interfaces, supporting both IPv4 and IPv6.
+// Addresses returns all usable IP addresses of the VM (for dual-stack support).
+// It collects IPs from all network interfaces, supporting both IPv4 and IPv6,
+// and skips link-local addresses (169.254.0.0/16 and fe80::/10) which are only
+// valid on a single link and cannot be used to reach the VM from outside the
+// guest.
 func (m *Machine) Addresses() []string {
 	if m.vmiInstance == nil {
 		return nil
 	}
 
 	var addresses []string
+	seen := sets.New[string]()
+	add := func(ip string) {
+		if !IsUsableNodeAddress(ip) || seen.Has(ip) {
+			return
+		}
+		seen.Insert(ip)
+		addresses = append(addresses, ip)
+	}
 	for _, iface := range m.vmiInstance.Status.Interfaces {
-		addresses = append(addresses, iface.IPs...)
+		add(iface.IP)
+		for _, ip := range iface.IPs {
+			add(ip)
+		}
 	}
 	return addresses
+}
+
+// IsUsableNodeAddress reports whether address can be published as a node
+// address, i.e. it is non-empty and not a link-local address (169.254.0.0/16
+// or fe80::/10). Link-local addresses are only valid on a single link and are
+// not routable from outside the guest, so they must not be exposed as machine
+// or node addresses.
+func IsUsableNodeAddress(address string) bool {
+	if address == "" {
+		return false
+	}
+
+	ip, err := netip.ParseAddr(address)
+	if err != nil {
+		// Preserve values that are not plain IPs; only link-local addresses
+		// are explicitly excluded here.
+		return true
+	}
+
+	return !ip.IsLinkLocalUnicast()
 }
 
 // IsReady checks if the VM is ready

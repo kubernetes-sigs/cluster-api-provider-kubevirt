@@ -1767,3 +1767,35 @@ var _ = Describe("updateNodeProviderID", func() {
 		Expect(kubevirtMachine.Status.NodeUpdated).To(BeFalse())
 	})
 })
+
+var _ = Describe("machineHasKnownInternalIP", func() {
+	It("should return false when the machine has no addresses", func() {
+		kubevirtMachine := &infrav1.KubevirtMachine{}
+		Expect(machineHasKnownInternalIP(kubevirtMachine)).To(BeFalse())
+	})
+
+	It("should return false when the only internal IPs are link-local", func() {
+		kubevirtMachine := &infrav1.KubevirtMachine{
+			Status: infrav1.KubevirtMachineStatus{
+				Addresses: []clusterv1.MachineAddress{
+					{Type: clusterv1.MachineHostName, Address: "test-machine"},
+					{Type: clusterv1.MachineInternalIP, Address: "169.254.10.20"},
+					{Type: clusterv1.MachineInternalIP, Address: "fe80::5054:ff:fe12:3456"},
+				},
+			},
+		}
+		Expect(machineHasKnownInternalIP(kubevirtMachine)).To(BeFalse())
+	})
+
+	It("should return true when a routable internal IP is known alongside link-local ones", func() {
+		kubevirtMachine := &infrav1.KubevirtMachine{
+			Status: infrav1.KubevirtMachineStatus{
+				Addresses: []clusterv1.MachineAddress{
+					{Type: clusterv1.MachineInternalIP, Address: "fe80::5054:ff:fe12:3456"},
+					{Type: clusterv1.MachineInternalIP, Address: "10.0.0.5"},
+				},
+			},
+		}
+		Expect(machineHasKnownInternalIP(kubevirtMachine)).To(BeTrue())
+	})
+})
