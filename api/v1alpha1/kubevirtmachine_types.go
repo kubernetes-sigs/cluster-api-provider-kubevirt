@@ -21,7 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
-	"sigs.k8s.io/cluster-api/errors" //nolint:staticcheck // deprecated but no replacement yet
+	"sigs.k8s.io/cluster-api/api/deprecated/errors" //nolint:staticcheck // deprecated but no replacement yet
 )
 
 const (

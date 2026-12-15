@@ -35,7 +35,7 @@ import (
 	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
 	clusterv1beta1 "sigs.k8s.io/cluster-api/api/core/v1beta1" //nolint SA1019
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
-	"sigs.k8s.io/cluster-api/feature"
+	"sigs.k8s.io/cluster-api/pkg/features"
 	"sigs.k8s.io/cluster-api/util/flags"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -130,7 +130,7 @@ func initFlags(fs *pflag.FlagSet) {
 	fs.StringSliceVar(&excludeAnnotations, "exclude-annotations", nil,
 		"Comma-separated list of annotation names. Objects carrying any of these annotations are excluded from reconciliation and webhook validation.")
 
-	feature.MutableGates.AddFlag(fs)
+	features.MutableGates.AddFlag(fs)
 
 	flags.AddManagerOptions(fs, &managerOptions)
 }
