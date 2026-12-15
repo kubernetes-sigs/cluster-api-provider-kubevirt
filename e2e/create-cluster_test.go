@@ -176,7 +176,7 @@ var _ = Describe("CreateCluster", func() {
 			lbIP = updatedLB.Spec.ClusterIP
 		}, 30*time.Second, 5*time.Second).Should(Succeed(), "lb should have provided an ip")
 
-		By("Setting ready=true on kvcluster object")
+		By("Setting ready and provisioned on kvcluster object")
 		kvCluster := &infrav1.KubevirtCluster{}
 		key := client.ObjectKey{Namespace: namespace, Name: clusterName}
 		Expect(k8sclient.Get(ctx, key, kvCluster)).To(Succeed())
@@ -192,17 +192,23 @@ var _ = Describe("CreateCluster", func() {
 			Status: metav1.ConditionTrue,
 			Reason: "LoadBalancerAvailable",
 		})
+		provisioned := true
 		kvCluster.Status.Ready = true
+		kvCluster.Status.Initialization = &infrav1.KubevirtClusterInitializationStatus{
+			Provisioned: &provisioned,
+		}
 
 		Expect(k8sclient.Status().Update(ctx, kvCluster)).To(Succeed())
 
 		Eventually(func(g Gomega, ctx context.Context) bool {
 			g.Expect(k8sclient.Get(ctx, key, kvCluster)).To(Succeed())
-			return kvCluster.Status.Ready
+			return kvCluster.Status.Ready &&
+				kvCluster.Status.Initialization != nil &&
+				*kvCluster.Status.Initialization.Provisioned
 		}).WithContext(ctx).
 			WithTimeout(5*time.Minute).
 			WithPolling(10*time.Second).
-			Should(BeTrueBecause("kvCluster.Status.Ready should be true"), printObjFunc(kvCluster))
+			Should(BeTrueBecause("kvCluster should report ready and provisioned"), printObjFunc(kvCluster))
 	}
 
 	waitForMachineReadiness := func(ctx context.Context, numExpectedReady int, numExpectedNotReady int) {
