@@ -68,6 +68,13 @@ rules:
   - list
   - watch
 - apiGroups:
+  - cluster.x-k8s.io
+  resources:
+  - machines/status
+  verbs:
+  - patch
+  - update
+- apiGroups:
   - events.k8s.io
   resources:
   - events
@@ -93,6 +100,7 @@ rules:
   - kubevirtclusters/status
   - kubevirtmachines/status
   - kubevirtmachinetemplates/status
+  - kubevirtremediations/status
   verbs:
   - get
   - patch
@@ -104,6 +112,17 @@ rules:
   verbs:
   - get
   - list
+  - watch
+- apiGroups:
+  - infrastructure.cluster.x-k8s.io
+  resources:
+  - kubevirtremediations
+  verbs:
+  - delete
+  - get
+  - list
+  - patch
+  - update
   - watch
 - apiGroups:
   - kubevirt.io
