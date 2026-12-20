@@ -18,7 +18,10 @@ package controllers
 
 import (
 	gocontext "context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -29,7 +32,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/events"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 
@@ -85,7 +93,7 @@ var (
 
 	fakeClient                client.Client
 	kubevirtMachineReconciler KubevirtMachineReconciler
-	fakeWorkloadClusterClient client.Client
+	fakeWorkloadClusterClient *k8sfake.Clientset
 )
 
 var _ = Describe("KubevirtMachine event mapping", func() {
@@ -2093,6 +2101,16 @@ var _ = Describe("updateNodeProviderID", func() {
 		expectedProviderId  = "aa-66@test"
 	)
 
+	newMachineContext := func(kubevirtMachine *infrav1.KubevirtMachine) *context.MachineContext {
+		return &context.MachineContext{Context: gocontext.Background(), KubevirtMachine: kubevirtMachine, Logger: testLogger}
+	}
+
+	getWorkloadClusterNode := func() *corev1.Node {
+		workloadClusterNode, err := fakeWorkloadClusterClient.CoreV1().Nodes().Get(gocontext.Background(), kubevirtMachine.Name, metav1.GetOptions{})
+		Expect(err).ToNot(HaveOccurred())
+		return workloadClusterNode
+	}
+
 	BeforeEach(func() {
 		mockCtrl = gomock.NewController(GinkgoT())
 		workloadClusterMock = workloadclustermock.NewMockWorkloadCluster(mockCtrl)
@@ -2113,68 +2131,148 @@ var _ = Describe("updateNodeProviderID", func() {
 			InfraCluster:    infraClusterMock,
 		}
 
-		workloadClusterObjects := []client.Object{
-			&corev1.Node{
-				TypeMeta: metav1.TypeMeta{
-					Kind: "Node",
-				},
-				ObjectMeta: metav1.ObjectMeta{
-					Namespace: kubevirtMachine.Namespace,
-					Name:      kubevirtMachine.Name,
-				},
-			},
-		}
-		fakeWorkloadClusterClient = fake.NewClientBuilder().WithScheme(testing.SetupScheme()).WithObjects(workloadClusterObjects...).Build()
+		fakeWorkloadClusterClient = k8sfake.NewClientset(&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: kubevirtMachine.Name},
+		})
 	})
 
 	AfterEach(func() {})
 
 	It("should set providerID to Node", func() {
 		kubevirtMachine.Spec.ProviderID = &expectedProviderId
-		machineContext := &context.MachineContext{KubevirtMachine: kubevirtMachine, Logger: testLogger}
-		workloadClusterMock.EXPECT().GenerateWorkloadClusterClient(machineContext).Return(fakeWorkloadClusterClient, nil)
+		machineContext := newMachineContext(kubevirtMachine)
+		workloadClusterMock.EXPECT().GenerateWorkloadClusterK8sClient(machineContext).Return(fakeWorkloadClusterClient, nil)
 		out, err := kubevirtMachineReconciler.updateNodeProviderID(machineContext)
 		Expect(err).ShouldNot(HaveOccurred())
 		Expect(out).To(Equal(ctrl.Result{}))
-		workloadClusterNode := &corev1.Node{}
-		workloadClusterNodeKey := client.ObjectKey{Namespace: kubevirtMachine.Namespace, Name: kubevirtMachine.Name}
-		Expect(
-			fakeWorkloadClusterClient.Get(machineContext, workloadClusterNodeKey, workloadClusterNode),
-		).To(Succeed())
-		Expect(workloadClusterNode.Spec.ProviderID).To(Equal(expectedProviderId))
+		Expect(getWorkloadClusterNode().Spec.ProviderID).To(Equal(expectedProviderId))
 		Expect(kubevirtMachine.Status.NodeUpdated).To(BeTrue())
 	})
 
-	It("GenerateWorkloadClusterClient failure", func() {
+	It("should set providerID again on a Node that registered anew without it", func() {
 		kubevirtMachine.Spec.ProviderID = &expectedProviderId
-		machineContext := &context.MachineContext{KubevirtMachine: kubevirtMachine, Logger: testLogger}
-		workloadClusterMock.EXPECT().GenerateWorkloadClusterClient(machineContext).Return(nil, errors.New("test error"))
+		kubevirtMachine.Status.NodeUpdated = true
+		machineContext := newMachineContext(kubevirtMachine)
+		workloadClusterMock.EXPECT().GenerateWorkloadClusterK8sClient(machineContext).Return(fakeWorkloadClusterClient, nil)
+		out, err := kubevirtMachineReconciler.updateNodeProviderID(machineContext)
+		Expect(err).ShouldNot(HaveOccurred())
+		Expect(out).To(Equal(ctrl.Result{}))
+		Expect(getWorkloadClusterNode().Spec.ProviderID).To(Equal(expectedProviderId))
+		Expect(kubevirtMachine.Status.NodeUpdated).To(BeTrue())
+	})
+
+	It("should clear NodeUpdated when patching the Node fails", func() {
+		kubevirtMachine.Spec.ProviderID = &expectedProviderId
+		kubevirtMachine.Status.NodeUpdated = true
+		fakeWorkloadClusterClient.PrependReactor("patch", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("test error")
+		})
+		machineContext := newMachineContext(kubevirtMachine)
+		workloadClusterMock.EXPECT().GenerateWorkloadClusterK8sClient(machineContext).Return(fakeWorkloadClusterClient, nil)
+		_, err := kubevirtMachineReconciler.updateNodeProviderID(machineContext)
+		Expect(err).To(HaveOccurred())
+		Expect(kubevirtMachine.Status.NodeUpdated).To(BeFalse())
+	})
+
+	Context("when the Node already has a providerID", func() {
+		BeforeEach(func() {
+			fakeWorkloadClusterClient = k8sfake.NewClientset(&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: kubevirtMachine.Name},
+				Spec:       corev1.NodeSpec{ProviderID: "other://node"},
+			})
+			// The API server rejects any change to a non-empty spec.providerID.
+			fakeWorkloadClusterClient.PrependReactor("patch", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, errors.New("spec.providerID: Forbidden: node updates may not change providerID except from \"\" to valid")
+			})
+		})
+
+		It("should not patch the Node when the providerID matches", func() {
+			matchingProviderID := "other://node"
+			kubevirtMachine.Spec.ProviderID = &matchingProviderID
+			machineContext := newMachineContext(kubevirtMachine)
+			workloadClusterMock.EXPECT().GenerateWorkloadClusterK8sClient(machineContext).Return(fakeWorkloadClusterClient, nil)
+			out, err := kubevirtMachineReconciler.updateNodeProviderID(machineContext)
+			Expect(err).ShouldNot(HaveOccurred())
+			Expect(out).To(Equal(ctrl.Result{}))
+			Expect(kubevirtMachine.Status.NodeUpdated).To(BeTrue())
+		})
+
+		It("should neither patch the Node nor requeue when the providerID differs", func() {
+			kubevirtMachine.Spec.ProviderID = &expectedProviderId
+			kubevirtMachine.Status.NodeUpdated = true
+			machineContext := newMachineContext(kubevirtMachine)
+			workloadClusterMock.EXPECT().GenerateWorkloadClusterK8sClient(machineContext).Return(fakeWorkloadClusterClient, nil)
+			out, err := kubevirtMachineReconciler.updateNodeProviderID(machineContext)
+			Expect(err).ShouldNot(HaveOccurred())
+			Expect(out).To(Equal(ctrl.Result{}))
+			Expect(getWorkloadClusterNode().Spec.ProviderID).To(Equal("other://node"))
+			Expect(kubevirtMachine.Status.NodeUpdated).To(BeFalse())
+		})
+	})
+
+	DescribeTable("should give up on a workload cluster API server that does not answer",
+		func(answerNodeGet, nodeUpdatedAfter bool) {
+			nodeName := kubevirtMachine.Name
+			stop := make(chan struct{})
+			apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if answerNodeGet && r.Method == http.MethodGet {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(&corev1.Node{
+						TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Node"},
+						ObjectMeta: metav1.ObjectMeta{Name: nodeName},
+					})
+					return
+				}
+				<-stop
+			}))
+			DeferCleanup(func() {
+				close(stop)
+				apiServer.Close()
+			})
+			kubeClient, err := kubernetes.NewForConfig(&rest.Config{Host: apiServer.URL})
+			Expect(err).ToNot(HaveOccurred())
+
+			DeferCleanup(func(timeout time.Duration) { workloadClusterRequestTimeout = timeout }, workloadClusterRequestTimeout)
+			workloadClusterRequestTimeout = 100 * time.Millisecond
+
+			kubevirtMachine.Spec.ProviderID = &expectedProviderId
+			kubevirtMachine.Status.NodeUpdated = true
+			machineContext := newMachineContext(kubevirtMachine)
+			workloadClusterMock.EXPECT().GenerateWorkloadClusterK8sClient(machineContext).Return(kubeClient, nil)
+			result := make(chan error, 1)
+			go func() {
+				defer GinkgoRecover()
+				_, err := kubevirtMachineReconciler.updateNodeProviderID(machineContext)
+				result <- err
+			}()
+			Eventually(result).WithTimeout(5 * time.Second).Should(Receive(MatchError(gocontext.DeadlineExceeded)))
+			Expect(kubevirtMachine.Status.NodeUpdated).To(Equal(nodeUpdatedAfter))
+		},
+		Entry("on the Node GET", false, true),
+		Entry("on the Node patch", true, false),
+	)
+
+	It("GenerateWorkloadClusterK8sClient failure", func() {
+		kubevirtMachine.Spec.ProviderID = &expectedProviderId
+		machineContext := newMachineContext(kubevirtMachine)
+		workloadClusterMock.EXPECT().GenerateWorkloadClusterK8sClient(machineContext).Return(nil, errors.New("test error"))
 		out, err := kubevirtMachineReconciler.updateNodeProviderID(machineContext)
 		Expect(err).ShouldNot(HaveOccurred())
 		Expect(out).To(Equal(ctrl.Result{RequeueAfter: 10 * time.Second}))
-		workloadClusterNode := &corev1.Node{}
-		workloadClusterNodeKey := client.ObjectKey{Namespace: kubevirtMachine.Namespace, Name: kubevirtMachine.Name}
-		Expect(
-			fakeWorkloadClusterClient.Get(machineContext, workloadClusterNodeKey, workloadClusterNode),
-		).To(Succeed())
-		Expect(workloadClusterNode.Spec.ProviderID).NotTo(Equal(expectedProviderId))
+		Expect(getWorkloadClusterNode().Spec.ProviderID).NotTo(Equal(expectedProviderId))
 		Expect(kubevirtMachine.Status.NodeUpdated).To(BeFalse())
 	})
 
 	It("Node doesn't exist", func() {
-		kubevirtMachine.Spec.ProviderID = &expectedProviderId
-		machineContext := &context.MachineContext{KubevirtMachine: kubevirtMachineNotExist, Logger: testLogger}
-		workloadClusterMock.EXPECT().GenerateWorkloadClusterClient(machineContext).Return(fakeWorkloadClusterClient, nil)
+		kubevirtMachineNotExist.Spec.ProviderID = &expectedProviderId
+		kubevirtMachineNotExist.Status.NodeUpdated = true
+		machineContext := newMachineContext(kubevirtMachineNotExist)
+		workloadClusterMock.EXPECT().GenerateWorkloadClusterK8sClient(machineContext).Return(fakeWorkloadClusterClient, nil)
 		out, err := kubevirtMachineReconciler.updateNodeProviderID(machineContext)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(out).To(Equal(ctrl.Result{RequeueAfter: 10 * time.Second}))
-		workloadClusterNode := &corev1.Node{}
-		workloadClusterNodeKey := client.ObjectKey{Namespace: kubevirtMachine.Namespace, Name: kubevirtMachine.Name}
-		Expect(
-			fakeWorkloadClusterClient.Get(machineContext, workloadClusterNodeKey, workloadClusterNode),
-		).To(Succeed())
-		Expect(workloadClusterNode.Spec.ProviderID).NotTo(Equal(expectedProviderId))
-		Expect(kubevirtMachine.Status.NodeUpdated).To(BeFalse())
+		Expect(getWorkloadClusterNode().Spec.ProviderID).NotTo(Equal(expectedProviderId))
+		Expect(kubevirtMachineNotExist.Status.NodeUpdated).To(BeFalse())
 	})
 })
 
