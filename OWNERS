@@ -2,12 +2,16 @@
 
 approvers:
   - agradouski
-  - cchengleo
-  - rmohr
-  - davidvossel
-  - nirarg
   - nunnatsa
+  - orenc1
+  - qinqon
   - sig-cluster-lifecycle-leads
 reviewers:
+  - agradouski
+  - nunnatsa
   - qinqon
-
+  - orenc1
+emeritus_approvers:
+  - davidvossel
+  - nirarg
+  - rmohr
