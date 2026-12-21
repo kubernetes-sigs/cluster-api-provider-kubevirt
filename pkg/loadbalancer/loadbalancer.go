@@ -115,7 +115,7 @@ func (l *LoadBalancer) Create(ctx *context.ClusterContext) error {
 		return nil
 	}
 	if _, err := ctrlutil.CreateOrUpdate(ctx.Context, l.infraClient, lbService, mutateFn); err != nil {
-		return corev1.ErrIntOverflowGenerated
+		return fmt.Errorf("failed to create load balancer service: %w", err)
 	}
 
 	return nil
