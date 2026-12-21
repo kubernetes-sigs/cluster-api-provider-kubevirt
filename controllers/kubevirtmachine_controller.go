@@ -592,13 +592,14 @@ func machineHasKnownInternalIP(kubevirtMachine *infrav1.KubevirtMachine) bool {
 	return false
 }
 
-func (r *KubevirtMachineReconciler) updateNodeProviderID(ctx *context.MachineContext) (ctrl.Result, error) {
-	// If the provider ID is already updated on the Node, return
-	if ctx.KubevirtMachine.Status.NodeUpdated {
-		return ctrl.Result{}, nil
-	}
+var workloadClusterRequestTimeout = 10 * time.Second
 
-	workloadClusterClient, err := r.WorkloadCluster.GenerateWorkloadClusterClient(ctx)
+func (r *KubevirtMachineReconciler) updateNodeProviderID(ctx *context.MachineContext) (ctrl.Result, error) {
+	// Check the Node on every pass, whatever Status.NodeUpdated says: a VM that is stopped and started
+	// again can come back as a new Node of the same name without a providerID.
+	// The typed clientset is used because its requests honour the deadlines below; the controller-runtime
+	// client runs discovery first, and discovery ignores the context.
+	workloadClusterClient, err := r.WorkloadCluster.GenerateWorkloadClusterK8sClient(ctx)
 	if err != nil {
 		ctx.Logger.Error(err, "Workload cluster client is not available")
 	}
@@ -607,11 +608,14 @@ func (r *KubevirtMachineReconciler) updateNodeProviderID(ctx *context.MachineCon
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 
+	getCtx, cancelGet := gocontext.WithTimeout(ctx, workloadClusterRequestTimeout)
+	defer cancelGet()
+
 	// using workload cluster client, get the corresponding cluster node
-	workloadClusterNode := &corev1.Node{}
-	workloadClusterNodeKey := client.ObjectKey{Namespace: ctx.KubevirtMachine.Namespace, Name: ctx.KubevirtMachine.Name}
-	if err := workloadClusterClient.Get(ctx, workloadClusterNodeKey, workloadClusterNode); err != nil {
+	workloadClusterNode, err := workloadClusterClient.CoreV1().Nodes().Get(getCtx, ctx.KubevirtMachine.Name, metav1.GetOptions{})
+	if err != nil {
 		if apierrors.IsNotFound(err) {
+			ctx.KubevirtMachine.Status.NodeUpdated = false
 			ctx.Logger.Info(fmt.Sprintf("Waiting for workload cluster node to appear for machine %s/%s...", ctx.KubevirtMachine.Namespace, ctx.KubevirtMachine.Name))
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		} else {
@@ -620,7 +624,18 @@ func (r *KubevirtMachineReconciler) updateNodeProviderID(ctx *context.MachineCon
 	}
 
 	if workloadClusterNode.Spec.ProviderID == *ctx.KubevirtMachine.Spec.ProviderID {
-		// Node is already updated, return
+		ctx.KubevirtMachine.Status.NodeUpdated = true
+		return ctrl.Result{}, nil
+	}
+
+	ctx.KubevirtMachine.Status.NodeUpdated = false
+
+	if workloadClusterNode.Spec.ProviderID != "" {
+		// The API server rejects any change to a non-empty providerID, so patching would fail on every attempt.
+		ctx.Logger.Info("Workload cluster node has a different provider id, leaving it as is",
+			"node", workloadClusterNode.Name,
+			"nodeProviderID", workloadClusterNode.Spec.ProviderID,
+			"providerID", *ctx.KubevirtMachine.Spec.ProviderID)
 		return ctrl.Result{}, nil
 	}
 
@@ -630,8 +645,9 @@ func (r *KubevirtMachineReconciler) updateNodeProviderID(ctx *context.MachineCon
 
 	// using workload cluster client, patch cluster node
 	patchStr := fmt.Sprintf(`{"spec": {"providerID": "%s"}}`, *ctx.KubevirtMachine.Spec.ProviderID)
-	mergePatch := client.RawPatch(types.MergePatchType, []byte(patchStr))
-	if err := workloadClusterClient.Patch(ctx, workloadClusterNode, mergePatch); err != nil {
+	patchCtx, cancelPatch := gocontext.WithTimeout(ctx, workloadClusterRequestTimeout)
+	defer cancelPatch()
+	if _, err := workloadClusterClient.CoreV1().Nodes().Patch(patchCtx, workloadClusterNode.Name, types.MergePatchType, []byte(patchStr), metav1.PatchOptions{}); err != nil {
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, errors.Wrapf(err, "failed to patch workload cluster node")
 	}
 	ctx.KubevirtMachine.Status.NodeUpdated = true
