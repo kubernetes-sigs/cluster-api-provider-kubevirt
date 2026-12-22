@@ -88,7 +88,7 @@ current-context: workload
 		server.Close()
 	})
 
-	It("fails a controller-runtime client request instead of blocking the reconcile", func() {
+	It("fails a controller-runtime client request instead of blocking the reconcile", func(ctx gocontext.Context) {
 		c, err := workload.GenerateWorkloadClusterClient(machineContext)
 		Expect(err).ToNot(HaveOccurred())
 
