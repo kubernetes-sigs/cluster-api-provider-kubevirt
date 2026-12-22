@@ -1,9 +1,10 @@
 package workloadcluster
 
 import (
+	"errors"
+	"fmt"
 	"time"
 
-	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
 	k8sclient "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
@@ -36,20 +37,20 @@ func (w *workloadCluster) GenerateWorkloadClusterClient(ctx *context.MachineCont
 	// get workload cluster kubeconfig
 	kubeConfig, err := w.getKubeconfigForWorkloadCluster(ctx)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to get kubeconfig for workload cluster")
+		return nil, fmt.Errorf("failed to get kubeconfig for workload cluster: %w", err)
 	}
 
 	// generate REST config
 	restConfig, err := clientcmd.RESTConfigFromKubeConfig([]byte(kubeConfig))
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to create REST config")
+		return nil, fmt.Errorf("failed to create REST config: %w", err)
 	}
 	restConfig.Timeout = w.timeout
 
 	// create the client
 	workloadClusterClient, err := client.New(restConfig, client.Options{Scheme: w.Scheme()})
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to create workload cluster client")
+		return nil, fmt.Errorf("failed to create workload cluster client: %w", err)
 	}
 
 	return workloadClusterClient, nil
@@ -60,20 +61,20 @@ func (w *workloadCluster) GenerateWorkloadClusterK8sClient(ctx *context.MachineC
 	// get workload cluster kubeconfig
 	kubeConfig, err := w.getKubeconfigForWorkloadCluster(ctx)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to get kubeconfig for workload cluster")
+		return nil, fmt.Errorf("failed to get kubeconfig for workload cluster: %w", err)
 	}
 
 	// generate REST config
 	restConfig, err := clientcmd.RESTConfigFromKubeConfig([]byte(kubeConfig))
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to create REST config")
+		return nil, fmt.Errorf("failed to create REST config: %w", err)
 	}
 	restConfig.Timeout = w.timeout
 
 	// create the client
 	workloadClusterClient, err := k8sclient.NewForConfig(restConfig)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to create workload cluster client")
+		return nil, fmt.Errorf("failed to create workload cluster client: %w", err)
 	}
 
 	return workloadClusterClient, nil
@@ -85,7 +86,7 @@ func (w *workloadCluster) getKubeconfigForWorkloadCluster(ctx *context.MachineCo
 	kubeconfigSecret := &corev1.Secret{}
 	kubeconfigSecretKey := client.ObjectKey{Namespace: ctx.KubevirtCluster.Namespace, Name: ctx.Cluster.Name + "-kubeconfig"}
 	if err := w.Get(ctx, kubeconfigSecretKey, kubeconfigSecret); err != nil {
-		return "", errors.Wrapf(err, "failed to fetch kubeconfig for workload cluster")
+		return "", fmt.Errorf("failed to fetch kubeconfig for workload cluster: %w", err)
 	}
 
 	// read kubeconfig

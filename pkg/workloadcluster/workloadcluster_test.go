@@ -92,20 +92,20 @@ current-context: workload
 		c, err := workload.GenerateWorkloadClusterClient(machineContext)
 		Expect(err).ToNot(HaveOccurred())
 
-		done := make(chan error, 1)
-		go func() { done <- c.Get(gocontext.Background(), client.ObjectKey{Name: "node"}, &corev1.Node{}) }()
-		Eventually(done).WithTimeout(5*time.Second).Should(Receive(HaveOccurred()))
+		requestErr := make(chan error, 1)
+		go func() { requestErr <- c.Get(ctx, client.ObjectKey{Name: "node"}, &corev1.Node{}) }()
+		Eventually(requestErr).WithTimeout(5 * time.Second).Should(Receive(HaveOccurred()))
 	})
 
-	It("fails a clientset request instead of blocking the reconcile", func() {
+	It("fails a clientset request instead of blocking the reconcile", func(ctx gocontext.Context) {
 		cs, err := workload.GenerateWorkloadClusterK8sClient(machineContext)
 		Expect(err).ToNot(HaveOccurred())
 
-		done := make(chan error, 1)
+		requestErr := make(chan error, 1)
 		go func() {
-			_, err := cs.CoreV1().Nodes().Get(gocontext.Background(), "node", metav1.GetOptions{})
-			done <- err
+			_, err := cs.CoreV1().Nodes().Get(ctx, "node", metav1.GetOptions{})
+			requestErr <- err
 		}()
-		Eventually(done, 5*time.Second).Should(Receive(HaveOccurred()))
+		Eventually(requestErr).WithTimeout(5 * time.Second).Should(Receive(HaveOccurred()))
 	})
 })
