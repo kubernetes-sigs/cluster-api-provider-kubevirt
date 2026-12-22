@@ -94,7 +94,7 @@ current-context: workload
 
 		done := make(chan error, 1)
 		go func() { done <- c.Get(gocontext.Background(), client.ObjectKey{Name: "node"}, &corev1.Node{}) }()
-		Eventually(done, 5*time.Second).Should(Receive(HaveOccurred()))
+		Eventually(done).WithTimeout(5*time.Second).Should(Receive(HaveOccurred()))
 	})
 
 	It("fails a clientset request instead of blocking the reconcile", func() {
