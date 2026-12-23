@@ -2,6 +2,7 @@ package controllers_test
 
 import (
 	goContext "context"
+	"errors"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -15,6 +16,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-kubevirt/api/v1alpha1"
 	"sigs.k8s.io/cluster-api-provider-kubevirt/controllers"
@@ -162,6 +164,33 @@ var _ = Describe("Reconcile", func() {
 			})
 			// Load Balancer service is not ready yet.
 			Expect(err).Should(HaveOccurred())
+		})
+
+		It("should keep the ssh keys secret set by the user when it cannot be read", func() {
+			secretName := "own-keys"
+			kubevirtCluster.Spec.SshKeys.DataSecretName = &secretName
+			kubevirtCluster.Spec.ControlPlaneEndpoint.Host = "192.0.2.1"
+			setupClient([]ctrlclient.Object{cluster, kubevirtCluster})
+			infraClusterMock.EXPECT().GenerateInfraClusterClient(gomock.Any(), gomock.Any(), gomock.Any()).Return(fakeClient, kubevirtCluster.Namespace, nil)
+
+			errRead := errors.New("etcdserver: leader changed")
+			failed := false
+			kubevirtClusterReconciler.Client = interceptor.NewClient(fakeClient.(ctrlclient.WithWatch), interceptor.Funcs{
+				Get: func(ctx goContext.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+					if _, ok := obj.(*corev1.Secret); ok && !failed {
+						failed = true
+						return errRead
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+
+			_, err := kubevirtClusterReconciler.Reconcile(fakeContext, ctrl.Request{NamespacedName: ctrlclient.ObjectKeyFromObject(kubevirtCluster)})
+			Expect(err).Should(MatchError(errRead))
+
+			updated := &infrav1.KubevirtCluster{}
+			Expect(fakeClient.Get(fakeContext, ctrlclient.ObjectKeyFromObject(kubevirtCluster), updated)).To(Succeed())
+			Expect(updated.Spec.SshKeys.DataSecretName).To(HaveValue(Equal(secretName)))
 		})
 	})
 

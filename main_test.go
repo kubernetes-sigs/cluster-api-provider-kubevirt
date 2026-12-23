@@ -19,10 +19,12 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,6 +32,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2/textlogger"
 	"k8s.io/utils/ptr"
 	kubevirtv1 "kubevirt.io/api/core/v1"
@@ -76,6 +79,10 @@ func TestIntegrationManagerStartup(t *testing.T) {
 		t.Run("the manager runs while remediation is disabled", func(t *testing.T) {
 			enableRemediation = false
 			expectWorkingManager(t, env, nil)
+		})
+
+		t.Run("the manager keeps the data of Secrets out of its cache", func(t *testing.T) {
+			expectSecretsWatchedByMetadata(t, env)
 		})
 
 		t.Run("remediation cannot be enabled", func(t *testing.T) {
@@ -165,6 +172,7 @@ func newTestManager(t *testing.T, env *envtest.Environment) ctrl.Manager {
 
 	mgr, err := ctrl.NewManager(env.Config, ctrl.Options{
 		Scheme:                 myscheme,
+		Client:                 managerClientOptions(),
 		Metrics:                metricsserver.Options{BindAddress: "0"},
 		HealthProbeBindAddress: "0",
 		Controller: config.Controller{
@@ -238,6 +246,43 @@ func expectWorkingManager(t *testing.T, env *envtest.Environment, excludedAnnota
 
 	return mgr
 }
+
+// expectSecretsWatchedByMetadata expects the running manager to ask for the
+// Secrets of the cluster by metadata only, also after its client read one.
+func expectSecretsWatchedByMetadata(t *testing.T, env *envtest.Environment) {
+	t.Helper()
+	g := NewWithT(t)
+
+	var mu sync.Mutex
+	var accepted []string
+	recorded := *env
+	recorded.Config = rest.CopyConfig(env.Config)
+	recorded.Config.Wrap(func(next http.RoundTripper) http.RoundTripper {
+		return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodGet && req.URL.Path == "/api/v1/secrets" {
+				mu.Lock()
+				accepted = append(accepted, req.Header.Get("Accept"))
+				mu.Unlock()
+			}
+			return next.RoundTrip(req)
+		})
+	})
+
+	mgr := expectWorkingManager(t, &recorded, nil)
+
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{GenerateName: "read-", Namespace: metav1.NamespaceDefault}}
+	g.Expect(mgr.GetClient().Create(context.Background(), secret)).To(Succeed())
+	g.Expect(mgr.GetClient().Get(context.Background(), client.ObjectKeyFromObject(secret), secret)).To(Succeed())
+
+	mu.Lock()
+	defer mu.Unlock()
+	g.Expect(accepted).ToNot(BeEmpty())
+	g.Expect(accepted).To(HaveEach(ContainSubstring("as=PartialObjectMetadata")))
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 // expectRemediationToFollowClusterPause verifies the watches of the
 // KubevirtRemediation controller: a request is left alone while its Cluster is

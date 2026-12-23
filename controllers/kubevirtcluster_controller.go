@@ -247,7 +247,11 @@ func (r *KubevirtClusterReconciler) reconcileNormal(ctx *context.ClusterContext,
 
 	// Generate ssh keys for cluster nodes, and persist them to a secret
 	clusterNodeSSHKeys := ssh.NewClusterNodeSshKeys(ctx, r.Client)
-	if !clusterNodeSSHKeys.IsPersistedToSecret() {
+	persisted, err := clusterNodeSSHKeys.IsPersistedToSecret()
+	if err != nil {
+		return ctrl.Result{}, errors.Wrap(err, "failed to check for persisted ssh keys")
+	}
+	if !persisted {
 		if err := clusterNodeSSHKeys.GenerateNewKeys(); err != nil {
 			return ctrl.Result{}, errors.Wrap(err, "failed to generate new ssh keys")
 		}

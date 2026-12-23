@@ -2,6 +2,7 @@ package ssh_test
 
 import (
 	gocontext "context"
+	"errors"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -9,6 +10,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-kubevirt/api/v1alpha1"
 	"sigs.k8s.io/cluster-api-provider-kubevirt/pkg/context"
@@ -59,7 +61,8 @@ var _ = Describe("ClusterNodeSshKeys", func() {
 			Expect(err).To(BeNil())
 		})
 		It("is persisted returns false", func() {
-			result := clusterNodeSshKeys.IsPersistedToSecret()
+			result, err := clusterNodeSshKeys.IsPersistedToSecret()
+			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(BeFalse())
 		})
 		It("fetch persisted keys from secret returns an error", func() {
@@ -96,9 +99,41 @@ var _ = Describe("ClusterNodeSshKeys", func() {
 			}
 			secret, _ := clusterNodeSshKeys.GetKeysDataSecret()
 			Expect(secret).NotTo(BeNil())
-			result := clusterNodeSshKeys.IsPersistedToSecret()
+			result, err := clusterNodeSshKeys.IsPersistedToSecret()
+			Expect(err).NotTo(HaveOccurred())
 			Expect(result).To(BeTrue())
-			_ = clusterNodeSshKeys.FetchPersistedKeysFromSecret()
+			Expect(clusterNodeSshKeys.FetchPersistedKeysFromSecret()).To(Succeed())
+		})
+	})
+
+	Context("when the ssh keys secret cannot be read", func() {
+		newKeys := func(funcs interceptor.Funcs) *ssh.ClusterNodeSshKeys {
+			secretName := "own-keys"
+			ownKeysCluster := testing.NewKubevirtCluster(clusterName, kubevirtClusterName)
+			ownKeysCluster.Spec.SshKeys.DataSecretName = &secretName
+
+			return ssh.NewClusterNodeSshKeys(&context.ClusterContext{
+				Context:         gocontext.TODO(),
+				Cluster:         cluster,
+				KubevirtCluster: ownKeysCluster,
+			}, fake.NewClientBuilder().WithScheme(testing.SetupScheme()).WithInterceptorFuncs(funcs).Build())
+		}
+
+		It("should report a missing secret as not persisted", func() {
+			result, err := newKeys(interceptor.Funcs{}).IsPersistedToSecret()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).To(BeFalse())
+		})
+
+		It("should return any other error", func() {
+			errRead := errors.New("etcdserver: leader changed")
+			keys := newKeys(interceptor.Funcs{Get: func(gocontext.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return errRead
+			}})
+
+			_, err := keys.IsPersistedToSecret()
+			Expect(err).To(MatchError(errRead))
+			Expect(keys.FetchPersistedKeysFromSecret()).To(MatchError(errRead))
 		})
 	})
 })

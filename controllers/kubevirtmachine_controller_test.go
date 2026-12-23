@@ -156,28 +156,12 @@ var _ = Describe("KubevirtMachine event mapping", func() {
 		}
 		Expect(fakeClient.Update(ctx, anotherKubevirtMachine)).To(Succeed())
 
-		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: kubevirtMachine.Namespace, Name: "network-data"}}
+		secret := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Namespace: kubevirtMachine.Namespace, Name: "network-data"}}
 		requests := kubevirtMachineReconciler.SecretToKubevirtMachines(ctx, secret)
 		Expect(requests).To(ConsistOf(ctrl.Request{NamespacedName: client.ObjectKeyFromObject(kubevirtMachine)}))
 
-		unrelated := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: kubevirtMachine.Namespace, Name: "unrelated"}}
+		unrelated := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Namespace: kubevirtMachine.Namespace, Name: "unrelated"}}
 		Expect(kubevirtMachineReconciler.SecretToKubevirtMachines(ctx, unrelated)).To(BeEmpty())
-	})
-
-	DescribeTable("should let only the secrets that can hold network data through to the machine lookup",
-		func(data map[string][]byte, expected bool) {
-			secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "some-secret"}, Data: data}
-			Expect(hasNetworkDataKey(secret)).To(Equal(expected))
-		},
-		Entry("the networkdata key", map[string][]byte{"networkdata": []byte("version: 2")}, true),
-		Entry("the networkData key", map[string][]byte{"networkData": []byte("version: 2")}, true),
-		Entry("a network data key with an empty value, which a machine may be waiting on", map[string][]byte{"networkdata": {}}, true),
-		Entry("a bootstrap data secret", map[string][]byte{"value": []byte("shell-script")}, false),
-		Entry("a secret without data", nil, false),
-	)
-
-	It("should not take an object that is not a secret for a network data secret", func() {
-		Expect(hasNetworkDataKey(kubevirtMachine)).To(BeFalse())
 	})
 
 	It("should panic when kubevirt cluster is not specified.", func() {
@@ -814,9 +798,6 @@ var _ = Describe("reconcile a kubevirt machine", func() {
 			source.Data = map[string][]byte{"networkdata": []byte(noCloudNetworkData)}
 			Expect(fakeClient.Update(gocontext.Background(), source)).To(Succeed())
 
-			// The corrected secret carries the key, so the watch lets it through to the machine
-			Expect(hasNetworkDataKey(source)).To(BeTrue())
-
 			_, err = kubevirtMachineReconciler.reconcileNormal(machineContext)
 			Expect(err).ShouldNot(HaveOccurred())
 			Expect(cloudInitNoCloud(getVM()).NetworkDataSecretRef).To(HaveValue(Equal(corev1.LocalObjectReference{Name: machineNetworkDataSecretKey(kubevirtMachine).Name})))
@@ -986,6 +967,17 @@ var _ = Describe("reconcile a kubevirt machine", func() {
 		Expect(err).To(HaveOccurred())
 
 		Expect(machineContext.Machine.ObjectMeta.Finalizers).To(BeEmpty())
+	})
+
+	It("should return an error when the ssh keys secret cannot be read", func() {
+		setupClient(machineFactoryMock, []client.Object{cluster, kubevirtCluster, machine, kubevirtMachine, sshKeySecret, bootstrapSecret})
+		errRead := errors.New("etcdserver: leader changed")
+		kubevirtMachineReconciler.Client = interceptor.NewClient(fakeClient.(client.WithWatch), interceptor.Funcs{
+			Get: func(gocontext.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error { return errRead },
+		})
+
+		_, err := kubevirtMachineReconciler.reconcileNormal(machineContext)
+		Expect(err).To(MatchError(errRead))
 	})
 
 	It("should create KubeVirt VM with externally managed cluster and no ssh key", func() {

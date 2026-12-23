@@ -45,7 +45,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-kubevirt/api/v1alpha1"
 	"sigs.k8s.io/cluster-api-provider-kubevirt/pkg/annotationfilter"
@@ -265,7 +264,11 @@ func (r *KubevirtMachineReconciler) reconcileNormal(ctx *context.MachineContext)
 
 	if !annotations.IsExternallyManaged(ctx.KubevirtCluster) {
 		clusterNodeSshKeys = ssh.NewClusterNodeSshKeys(ctx.ClusterContext(), r.Client)
-		if persisted := clusterNodeSshKeys.IsPersistedToSecret(); !persisted {
+		persisted, err := clusterNodeSshKeys.IsPersistedToSecret()
+		if err != nil {
+			return ctrl.Result{}, errors.Wrap(err, "failed to check for persisted ssh keys")
+		}
+		if !persisted {
 			ctx.Logger.Info("Waiting for ssh keys data secret to be created by KubevirtCluster controller...")
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
@@ -758,9 +761,9 @@ func (r *KubevirtMachineReconciler) SetupWithManager(goctx gocontext.Context, mg
 		Watches(
 			&corev1.Secret{},
 			handler.EnqueueRequestsFromMapFunc(r.SecretToKubevirtMachines),
-			// The secrets of the whole management cluster pass through here. Only the ones that
-			// can be a network data secret get as far as the lookup of the machines.
-			builder.WithPredicates(predicate.NewPredicateFuncs(hasNetworkDataKey)),
+			// The secrets of the whole management cluster pass through here, and the informer
+			// keeps what it receives in memory.
+			builder.OnlyMetadata,
 		).
 		Watches(
 			&clusterv1.Cluster{},
@@ -791,33 +794,10 @@ func networkDataSecretRefIndexFunc(o client.Object) []string {
 	return []string{ref.Name}
 }
 
-// hasNetworkDataKey tells whether an object is a secret carrying one of the network data keys.
-// For an update, it is asked about the new object: a secret that gains the key gets through, and
-// so does one whose key was emptied or filled.
-func hasNetworkDataKey(o client.Object) bool {
-	secret, ok := o.(*corev1.Secret)
-	if !ok {
-		return false
-	}
-
-	for _, dataKey := range cloudinit.NetworkDataSecretKeys {
-		if _, found := secret.Data[dataKey]; found {
-			return true
-		}
-	}
-
-	return false
-}
-
 // SecretToKubevirtMachines enqueues machines that reference the changed network data secret.
 func (r *KubevirtMachineReconciler) SecretToKubevirtMachines(ctx gocontext.Context, o client.Object) []ctrl.Request {
-	secret, ok := o.(*corev1.Secret)
-	if !ok {
-		panic(fmt.Sprintf("Expected a Secret but got a %T", o))
-	}
-
 	machineList := &infrav1.KubevirtMachineList{}
-	if err := r.List(ctx, machineList, client.InNamespace(secret.Namespace), client.MatchingFields{networkDataSecretRefIndex: secret.Name}); err != nil {
+	if err := r.List(ctx, machineList, client.InNamespace(o.GetNamespace()), client.MatchingFields{networkDataSecretRefIndex: o.GetName()}); err != nil {
 		return nil
 	}
 
