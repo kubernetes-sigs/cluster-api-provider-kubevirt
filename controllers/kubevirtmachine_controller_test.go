@@ -988,6 +988,17 @@ var _ = Describe("reconcile a kubevirt machine", func() {
 		Expect(machineContext.Machine.ObjectMeta.Finalizers).To(BeEmpty())
 	})
 
+	It("should return an error when the ssh keys secret cannot be read", func() {
+		setupClient(machineFactoryMock, []client.Object{cluster, kubevirtCluster, machine, kubevirtMachine, sshKeySecret, bootstrapSecret})
+		errRead := errors.New("etcdserver: leader changed")
+		kubevirtMachineReconciler.Client = interceptor.NewClient(fakeClient.(client.WithWatch), interceptor.Funcs{
+			Get: func(gocontext.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error { return errRead },
+		})
+
+		_, err := kubevirtMachineReconciler.reconcileNormal(machineContext)
+		Expect(err).To(MatchError(errRead))
+	})
+
 	It("should create KubeVirt VM with externally managed cluster and no ssh key", func() {
 
 		kubevirtCluster.Annotations = map[string]string{

@@ -265,7 +265,11 @@ func (r *KubevirtMachineReconciler) reconcileNormal(ctx *context.MachineContext)
 
 	if !annotations.IsExternallyManaged(ctx.KubevirtCluster) {
 		clusterNodeSshKeys = ssh.NewClusterNodeSshKeys(ctx.ClusterContext(), r.Client)
-		if persisted := clusterNodeSshKeys.IsPersistedToSecret(); !persisted {
+		persisted, err := clusterNodeSshKeys.IsPersistedToSecret()
+		if err != nil {
+			return ctrl.Result{}, errors.Wrap(err, "failed to check for persisted ssh keys")
+		}
+		if !persisted {
 			ctx.Logger.Info("Waiting for ssh keys data secret to be created by KubevirtCluster controller...")
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}

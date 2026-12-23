@@ -19,6 +19,7 @@ package ssh
 import (
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	clusterutil "sigs.k8s.io/cluster-api/util"
@@ -121,24 +122,32 @@ func (c *ClusterNodeSshKeys) GetKeysDataSecret() (*corev1.Secret, error) {
 	return s, nil
 }
 
-// IsPersistedToSecret checks if a secret with ssh keys already exists, and contains key values
-func (c *ClusterNodeSshKeys) IsPersistedToSecret() bool {
-	if sshKeysSecret, err := c.GetKeysDataSecret(); err == nil {
-		return sshKeysSecret.Data != nil && sshKeysSecret.Data["pub"] != nil && sshKeysSecret.Data["key"] != nil
+// IsPersistedToSecret checks if a secret with ssh keys already exists, and contains key values.
+// It returns an error when the secret could not be read, which does not mean that it is missing.
+func (c *ClusterNodeSshKeys) IsPersistedToSecret() (bool, error) {
+	if c.sshKeysSecretName() == "" {
+		return false, nil
 	}
 
-	return false
+	sshKeysSecret, err := c.GetKeysDataSecret()
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	return sshKeysSecret.Data["pub"] != nil && sshKeysSecret.Data["key"] != nil, nil
 }
 
 // FetchPersistedKeysFromSecret fetches public and private keys from secret
 // note, the public key is base64 encoded "ssh-rsa ..." string
 // note, the private key is in PEM format
 func (c *ClusterNodeSshKeys) FetchPersistedKeysFromSecret() error {
-	if !c.IsPersistedToSecret() {
-		return errors.New("keys have not been persisted to secret yet")
+	sshKeysSecret, err := c.GetKeysDataSecret()
+	if err != nil {
+		return err
 	}
-
-	sshKeysSecret, _ := c.GetKeysDataSecret()
 	if pub, ok := sshKeysSecret.Data["pub"]; !ok {
 		return errors.New("error retrieving secret data: pub value is missing")
 	} else {
