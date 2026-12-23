@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/spf13/pflag"
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -190,6 +191,7 @@ func main() {
 			SyncPeriod:        &syncPeriod,
 			DefaultNamespaces: defaultNamespaces,
 		},
+		Client:                 managerClientOptions(),
 		HealthProbeBindAddress: healthAddr,
 		WebhookServer: webhook.NewServer(webhook.Options{
 			Port:    webhookPort,
@@ -218,6 +220,17 @@ func main() {
 	if err := mgr.Start(ctx); err != nil {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
+	}
+}
+
+// managerClientOptions makes the client read Secrets from the API server. The
+// controllers read a few of them by name, and a cached read of one starts an
+// informer that holds every Secret in the watched namespaces.
+func managerClientOptions() k8sclient.Options {
+	return k8sclient.Options{
+		Cache: &k8sclient.CacheOptions{
+			DisableFor: []k8sclient.Object{&corev1.Secret{}},
+		},
 	}
 }
 
