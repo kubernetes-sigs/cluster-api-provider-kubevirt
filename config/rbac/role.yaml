@@ -130,6 +130,8 @@ rules:
   - virtualmachineinstancemigrations
   verbs:
   - create
+  - get
+  - list
 - apiGroups:
   - kubevirt.io
   resources:

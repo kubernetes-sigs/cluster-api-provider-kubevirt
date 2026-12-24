@@ -20,6 +20,7 @@ import (
 	gocontext "context"
 	"fmt"
 	"net/netip"
+	"sort"
 	"time"
 
 	"github.com/pkg/errors"
@@ -709,10 +710,23 @@ func (m *Machine) tryMigrateVMI() (migrationResult, error) {
 		}
 	}
 
-	// No active migration. Check if we've already submitted a migration CR
-	// on a previous reconcile (waiting for KubeVirt to pick it up).
-	if _, exists := m.machineContext.KubevirtMachine.Annotations[infrav1.VmiMigrationSubmitted]; exists {
+	// No active migration. Check the submitted migration object so CAPK can
+	// distinguish a queued migration from one that failed before KubeVirt
+	// populated the VMI's MigrationState.
+	submittedMigration, found, err := m.submittedMigration()
+	if err != nil {
+		return migrationResult{}, err
+	}
+	if found {
+		if submittedMigration.Status.Phase == kubevirtv1.MigrationFailed {
+			m.machineContext.Logger.Info("VirtualMachineInstanceMigration failed before the VMI migration started, falling back to drain+delete",
+				"migration", submittedMigration.Name,
+				"vmi", m.vmiInstance.Name)
+			return migrationResult{resetGracePeriod: true}, nil
+		}
+
 		m.machineContext.Logger.Info("Migration already submitted, waiting for KubeVirt to start it",
+			"migration", submittedMigration.Name,
 			"vmi", m.vmiInstance.Name)
 		return migrationResult{requeueAfter: 10 * time.Second}, nil
 	}
@@ -734,7 +748,7 @@ func (m *Machine) tryMigrateVMI() (migrationResult, error) {
 		return migrationResult{}, nil
 	}
 
-	if err := m.setMigrationSubmittedAnnotation(); err != nil {
+	if err := m.setMigrationSubmittedAnnotation(migration); err != nil {
 		return migrationResult{}, err
 	}
 
@@ -744,8 +758,56 @@ func (m *Machine) tryMigrateVMI() (migrationResult, error) {
 	return migrationResult{requeueAfter: 10 * time.Second}, nil
 }
 
-func (m *Machine) setMigrationSubmittedAnnotation() error {
-	patch := fmt.Sprintf(`{"metadata":{"annotations":{"%s": "true"}}}`, infrav1.VmiMigrationSubmitted)
+// submittedMigration returns the migration CAPK submitted for this VMI. New
+// annotations contain the migration name. Legacy annotations contain true, in
+// which case the newest migration for the VMI is used.
+func (m *Machine) submittedMigration() (*kubevirtv1.VirtualMachineInstanceMigration, bool, error) {
+	submittedName, exists := m.machineContext.KubevirtMachine.Annotations[infrav1.VmiMigrationSubmitted]
+	if !exists {
+		return nil, false, nil
+	}
+
+	if submittedName != "true" {
+		migration := &kubevirtv1.VirtualMachineInstanceMigration{}
+		key := types.NamespacedName{Namespace: m.vmiInstance.Namespace, Name: submittedName}
+		if err := m.infraClient.Get(m.machineContext, key, migration); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil, false, nil
+			}
+			return nil, false, fmt.Errorf("failed to get VirtualMachineInstanceMigration %s: %w", submittedName, err)
+		}
+		return migration, true, nil
+	}
+
+	migrationList := &kubevirtv1.VirtualMachineInstanceMigrationList{}
+	if err := m.infraClient.List(m.machineContext, migrationList, client.InNamespace(m.vmiInstance.Namespace)); err != nil {
+		return nil, false, fmt.Errorf("failed to list VirtualMachineInstanceMigrations: %w", err)
+	}
+
+	matchingMigrations := make([]kubevirtv1.VirtualMachineInstanceMigration, 0)
+	for _, migration := range migrationList.Items {
+		if migration.Spec.VMIName == m.vmiInstance.Name {
+			matchingMigrations = append(matchingMigrations, migration)
+		}
+	}
+	if len(matchingMigrations) == 0 {
+		return nil, false, nil
+	}
+
+	sort.Slice(matchingMigrations, func(first, second int) bool {
+		firstTime := matchingMigrations[first].CreationTimestamp.Time
+		secondTime := matchingMigrations[second].CreationTimestamp.Time
+		if firstTime.Equal(secondTime) {
+			return matchingMigrations[first].Name > matchingMigrations[second].Name
+		}
+		return firstTime.After(secondTime)
+	})
+
+	return &matchingMigrations[0], true, nil
+}
+
+func (m *Machine) setMigrationSubmittedAnnotation(migration *kubevirtv1.VirtualMachineInstanceMigration) error {
+	patch := fmt.Sprintf(`{"metadata":{"annotations":{"%s": %q}}}`, infrav1.VmiMigrationSubmitted, migration.Name)
 	patchRequest := client.RawPatch(types.MergePatchType, []byte(patch))
 	if err := m.mgmtClient.Patch(m.machineContext, m.machineContext.KubevirtMachine, patchRequest); err != nil {
 		return fmt.Errorf("failed to set the %s annotation on KubevirtMachine %s: %w", infrav1.VmiMigrationSubmitted, m.machineContext.KubevirtMachine.Name, err)
