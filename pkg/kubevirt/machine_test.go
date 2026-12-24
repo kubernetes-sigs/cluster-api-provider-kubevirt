@@ -704,17 +704,24 @@ var _ = Describe("With KubeVirt VM running", func() {
 					updatedKM := &v1alpha1.KubevirtMachine{}
 					err = fakeClient.Get(gocontext.Background(), client.ObjectKeyFromObject(kubevirtMachine), updatedKM)
 					Expect(err).ToNot(HaveOccurred())
-					Expect(updatedKM.Annotations).To(HaveKey(v1alpha1.VmiMigrationSubmitted))
+					Expect(updatedKM.Annotations[v1alpha1.VmiMigrationSubmitted]).To(Equal(migrationList.Items[0].Name))
 					Expect(updatedKM.Annotations).ToNot(HaveKey(v1alpha1.VmiDeletionGraceTime))
 				})
 			})
 
 			When("migration already submitted but not yet started by KubeVirt", func() {
+				const migrationName = "test-kubevirt-machine-migration"
+
 				BeforeEach(func() {
-					kubevirtMachine.Annotations[v1alpha1.VmiMigrationSubmitted] = "true"
+					kubevirtMachine.Annotations[v1alpha1.VmiMigrationSubmitted] = migrationName
 				})
 
 				It("Should requeue without creating a duplicate migration", func() {
+					migration := newTestVirtualMachineInstanceMigration(virtualMachineInstance, migrationName, kubevirtv1.MigrationPhaseUnset)
+					fakeClient = fake.NewClientBuilder().
+						WithScheme(testing.SetupScheme()).
+						WithObjects(cluster, kubevirtCluster, machine, kubevirtMachine, virtualMachineInstance, virtualMachine, migration).
+						Build()
 					wlCluster.EXPECT().GenerateWorkloadClusterK8sClient(gomock.Any()).Times(0)
 
 					externalMachine, err := defaultTestMachine(machineContext, namespace, fakeClient, fakeVMCommandExecutor, []byte(sshKey))
@@ -728,13 +735,149 @@ var _ = Describe("With KubeVirt VM running", func() {
 					migrationList := &kubevirtv1.VirtualMachineInstanceMigrationList{}
 					err = fakeClient.List(gocontext.Background(), migrationList, client.InNamespace(virtualMachineInstance.Namespace))
 					Expect(err).ToNot(HaveOccurred())
-					Expect(migrationList.Items).To(BeEmpty())
+					Expect(migrationList.Items).To(HaveLen(1))
+					Expect(migrationList.Items[0].Name).To(Equal(migrationName))
 
 					By("Grace period timer should NOT be set yet")
 					updatedKM := &v1alpha1.KubevirtMachine{}
 					err = fakeClient.Get(gocontext.Background(), client.ObjectKeyFromObject(kubevirtMachine), updatedKM)
 					Expect(err).ToNot(HaveOccurred())
 					Expect(updatedKM.Annotations).ToNot(HaveKey(v1alpha1.VmiDeletionGraceTime))
+				})
+			})
+
+			When("a named migration failed before the VMI migration started", func() {
+				const migrationName = "test-kubevirt-machine-failed-migration"
+
+				BeforeEach(func() {
+					kubevirtMachine.Annotations[v1alpha1.VmiMigrationSubmitted] = migrationName
+				})
+
+				It("Should fall back to drain+delete", func() {
+					migration := newTestVirtualMachineInstanceMigration(virtualMachineInstance, migrationName, kubevirtv1.MigrationFailed)
+					fakeClient = fake.NewClientBuilder().
+						WithScheme(testing.SetupScheme()).
+						WithObjects(cluster, kubevirtCluster, machine, kubevirtMachine, virtualMachineInstance, virtualMachine, migration).
+						Build()
+
+					node := &corev1.Node{
+						ObjectMeta: metav1.ObjectMeta{
+							Name: kubevirtMachineName,
+						},
+					}
+					Expect(k8sfake.AddToScheme(setupRemoteScheme())).ToNot(HaveOccurred())
+					guestNodeClient := k8sfake.NewClientset(node)
+					wlCluster.EXPECT().GenerateWorkloadClusterK8sClient(gomock.Any()).Return(guestNodeClient, nil).Times(1)
+
+					externalMachine, err := defaultTestMachine(machineContext, namespace, fakeClient, fakeVMCommandExecutor, []byte(sshKey))
+					Expect(err).NotTo(HaveOccurred())
+
+					requeueDuration, err := externalMachine.DrainNodeIfNeeded(wlCluster)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(requeueDuration).To(Equal(10 * time.Second))
+
+					By("VMI should be deleted (drain+delete fallback)")
+					vmi := &kubevirtv1.VirtualMachineInstance{}
+					err = fakeClient.Get(gocontext.Background(), client.ObjectKey{Namespace: virtualMachineInstance.Namespace, Name: virtualMachineInstance.Name}, vmi)
+					Expect(err).To(HaveOccurred())
+					Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+					By("The submitted migration and grace period annotations should be removed")
+					updatedKM := &v1alpha1.KubevirtMachine{}
+					err = fakeClient.Get(gocontext.Background(), client.ObjectKeyFromObject(kubevirtMachine), updatedKM)
+					Expect(err).ToNot(HaveOccurred())
+					Expect(updatedKM.Annotations).ToNot(HaveKey(v1alpha1.VmiMigrationSubmitted))
+					Expect(updatedKM.Annotations).ToNot(HaveKey(v1alpha1.VmiDeletionGraceTime))
+				})
+			})
+
+			When("a legacy submitted migration is still pending", func() {
+				It("Should requeue without creating a duplicate migration", func() {
+					kubevirtMachine.Annotations[v1alpha1.VmiMigrationSubmitted] = "true"
+					migration := newTestVirtualMachineInstanceMigration(virtualMachineInstance, "legacy-pending-migration", kubevirtv1.MigrationPhaseUnset)
+					fakeClient = fake.NewClientBuilder().
+						WithScheme(testing.SetupScheme()).
+						WithObjects(cluster, kubevirtCluster, machine, kubevirtMachine, virtualMachineInstance, virtualMachine, migration).
+						Build()
+					wlCluster.EXPECT().GenerateWorkloadClusterK8sClient(gomock.Any()).Times(0)
+
+					externalMachine, err := defaultTestMachine(machineContext, namespace, fakeClient, fakeVMCommandExecutor, []byte(sshKey))
+					Expect(err).NotTo(HaveOccurred())
+
+					requeueDuration, err := externalMachine.DrainNodeIfNeeded(wlCluster)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(requeueDuration).To(Equal(10 * time.Second))
+
+					migrationList := &kubevirtv1.VirtualMachineInstanceMigrationList{}
+					err = fakeClient.List(gocontext.Background(), migrationList, client.InNamespace(virtualMachineInstance.Namespace))
+					Expect(err).ToNot(HaveOccurred())
+					Expect(migrationList.Items).To(HaveLen(1))
+
+					updatedKM := &v1alpha1.KubevirtMachine{}
+					err = fakeClient.Get(gocontext.Background(), client.ObjectKeyFromObject(kubevirtMachine), updatedKM)
+					Expect(err).ToNot(HaveOccurred())
+					Expect(updatedKM.Annotations).ToNot(HaveKey(v1alpha1.VmiDeletionGraceTime))
+				})
+			})
+
+			When("a legacy submitted migration failed before the VMI migration started", func() {
+				It("Should fall back to drain+delete", func() {
+					kubevirtMachine.Annotations[v1alpha1.VmiMigrationSubmitted] = "true"
+					migration := newTestVirtualMachineInstanceMigration(virtualMachineInstance, "legacy-failed-migration", kubevirtv1.MigrationFailed)
+					migration.CreationTimestamp = metav1.Now()
+					fakeClient = fake.NewClientBuilder().
+						WithScheme(testing.SetupScheme()).
+						WithObjects(cluster, kubevirtCluster, machine, kubevirtMachine, virtualMachineInstance, virtualMachine, migration).
+						Build()
+
+					node := &corev1.Node{
+						ObjectMeta: metav1.ObjectMeta{
+							Name: kubevirtMachineName,
+						},
+					}
+					Expect(k8sfake.AddToScheme(setupRemoteScheme())).ToNot(HaveOccurred())
+					guestNodeClient := k8sfake.NewClientset(node)
+					wlCluster.EXPECT().GenerateWorkloadClusterK8sClient(gomock.Any()).Return(guestNodeClient, nil).Times(1)
+
+					externalMachine, err := defaultTestMachine(machineContext, namespace, fakeClient, fakeVMCommandExecutor, []byte(sshKey))
+					Expect(err).NotTo(HaveOccurred())
+
+					requeueDuration, err := externalMachine.DrainNodeIfNeeded(wlCluster)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(requeueDuration).To(Equal(10 * time.Second))
+
+					vmi := &kubevirtv1.VirtualMachineInstance{}
+					err = fakeClient.Get(gocontext.Background(), client.ObjectKey{Namespace: virtualMachineInstance.Namespace, Name: virtualMachineInstance.Name}, vmi)
+					Expect(err).To(HaveOccurred())
+					Expect(apierrors.IsNotFound(err)).To(BeTrue())
+				})
+			})
+
+			When("the named migration is missing", func() {
+				BeforeEach(func() {
+					kubevirtMachine.Annotations[v1alpha1.VmiMigrationSubmitted] = "missing-migration"
+				})
+
+				It("Should create a replacement migration", func() {
+					wlCluster.EXPECT().GenerateWorkloadClusterK8sClient(gomock.Any()).Times(0)
+
+					externalMachine, err := defaultTestMachine(machineContext, namespace, fakeClient, fakeVMCommandExecutor, []byte(sshKey))
+					Expect(err).NotTo(HaveOccurred())
+
+					requeueDuration, err := externalMachine.DrainNodeIfNeeded(wlCluster)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(requeueDuration).To(Equal(10 * time.Second))
+
+					migrationList := &kubevirtv1.VirtualMachineInstanceMigrationList{}
+					err = fakeClient.List(gocontext.Background(), migrationList, client.InNamespace(virtualMachineInstance.Namespace))
+					Expect(err).ToNot(HaveOccurred())
+					Expect(migrationList.Items).To(HaveLen(1))
+					Expect(migrationList.Items[0].Spec.VMIName).To(Equal(virtualMachineInstance.Name))
+
+					updatedKM := &v1alpha1.KubevirtMachine{}
+					err = fakeClient.Get(gocontext.Background(), client.ObjectKeyFromObject(kubevirtMachine), updatedKM)
+					Expect(err).ToNot(HaveOccurred())
+					Expect(updatedKM.Annotations[v1alpha1.VmiMigrationSubmitted]).To(Equal(migrationList.Items[0].Name))
 				})
 			})
 
@@ -1675,6 +1818,21 @@ func setupRemoteScheme() *runtime.Scheme {
 func nowTimestamp() *metav1.Time {
 	t := metav1.Now()
 	return &t
+}
+
+func newTestVirtualMachineInstanceMigration(vmi *kubevirtv1.VirtualMachineInstance, name string, phase kubevirtv1.VirtualMachineInstanceMigrationPhase) *kubevirtv1.VirtualMachineInstanceMigration {
+	return &kubevirtv1.VirtualMachineInstanceMigration{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: vmi.Namespace,
+		},
+		Spec: kubevirtv1.VirtualMachineInstanceMigrationSpec{
+			VMIName: vmi.Name,
+		},
+		Status: kubevirtv1.VirtualMachineInstanceMigrationStatus{
+			Phase: phase,
+		},
+	}
 }
 
 // migrationFailClient wraps a controller-runtime client and fails Create

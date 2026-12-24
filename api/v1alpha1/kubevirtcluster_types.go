@@ -46,11 +46,12 @@ const ( // annotations
 	NodeCordonedByCapk       = "capk.cluster.x-k8s.io/node-cordoned"
 	NodeCordonedByCapkEscape = "capk.cluster.x-k8s.io~1node-cordoned"
 
-	// VmiMigrationSubmitted is set on KubevirtMachine when CAPK creates a
-	// VirtualMachineInstanceMigration for a migratable VMI. It prevents
-	// duplicate migration creates and decouples the grace period timer from
-	// migration submission -- the timer only starts when the migration is
-	// actively in progress.
+	// VmiMigrationSubmitted records the name of the VirtualMachineInstanceMigration
+	// CAPK creates for a migratable VMI. It prevents duplicate migration creates and
+	// decouples the grace period timer from migration submission -- the timer only
+	// starts when the migration is actively in progress. Older releases stored the
+	// literal value true; those annotations are still supported by looking up the
+	// most recent migration for the VMI.
 	VmiMigrationSubmitted = "capk.cluster.x-k8s.io/migration-submitted"
 )
 
@@ -186,4 +187,3 @@ type KubevirtClusterList struct {
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []KubevirtCluster `json:"items"`
 }
-
